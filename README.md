@@ -1,28 +1,46 @@
-# AlarmAPP v2
+<div align="center">
+  <h1>alarmAPP <kbd>v2.0</kbd></h1>
+  <p><strong>Zero-Runtime Pure Bash CLI Alarm Utility for Termux, Linux &amp; macOS</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/Bash-Pure%20Shell-111114?style=for-the-badge&labelColor=17171c&logo=gnubash&logoColor=e11d48" alt="Pure Bash" />
+    <img src="https://img.shields.io/badge/Termux-Android-111114?style=for-the-badge&labelColor=17171c&logo=android&logoColor=f4f4f6" alt="Termux" />
+    <img src="https://img.shields.io/badge/Linux%20%7C%20macOS-Supported-111114?style=for-the-badge&labelColor=17171c&logo=linux&logoColor=f4f4f6" alt="Linux and macOS" />
+    <img src="https://img.shields.io/badge/Audio-MPV-111114?style=for-the-badge&labelColor=17171c&logo=mpv&logoColor=f4f4f6" alt="MPV" />
+    <a href="./LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-e11d48?style=for-the-badge&labelColor=111114" alt="MIT License" />
+    </a>
+  </p>
+</div>
 
-Termux (Android), Linux ve macOS üzerinde çalışan, sıfır harici çalışma zamanı gerektiren saf Bash komut satırı alarm uygulaması.
+---
 
-## Öne Çıkan Özellikler
+**alarmAPP v2** is a lightweight, dependency-minimal pure Bash command-line alarm utility engineered for **Termux (Android)**, **Linux**, and **macOS**—featuring recursive multi-format music discovery, live countdowns, snooze, gradual volume fade-in, and a built-in synthetic fallback tone so you never miss an alarm.
 
-- **Akıllı Müzik Keşfi:**
-  - Platforma göre varsayılan klasörleri (Termux'ta `Music`, `Download`, `Alarms`, `Ringtones`, `Audio`; Linux/macOS'ta `XDG_MUSIC_DIR`, `~/Music`, `~/Müzik`, `~/Downloads`) **alt klasörleriyle birlikte** tarar ve sembolik bağlantıları tekilleştirir.
-  - Yalnızca `.mp3` değil; `.mp3`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.wav`, `.aac`, `.wma`, `.webm`, `.m4b`, `.aiff`, `.alac`, `.amr` formatlarını (büyük/küçük harf duyarsız) destekler.
-  - Boşluk, tek tırnak ve Türkçe karakter içeren dosya adlarını güvenle işler.
-  - Özel klasör (`-m`), belirli dosya veya YouTube/radyo URL'si (`-f`) desteği sunar (`yt-dlp` varsa YouTube/stream linklerini de oynatır).
-- **Kesintisiz Yedek Alarm Tonu (Fallback):**
-  - Hiç ses dosyası bulunamadığında, depolama izni verilmediğinde veya seçili dosya/URL çalma anında hata verdiğinde **mpv dahili sentetik alarm tonu** (ve `mpv` yoksa terminal zili/titreşim) devreye girer; uyanamama riskini ortadan kaldırır.
-- **Esnek Zaman Biçimleri:**
-  - Kısa saat yazımı (`alarm 07:30`, `alarm 8:5`), göreceli geri sayım (`alarm +30m`, `alarm +1h30m`, `alarm +45s`) ve eski kullanım (`alarm -s 08 -d 30`).
-  - Hedef saat bugün geçtiyse otomatik olarak **ertesi güne** ayarlanır.
-- **Modern Çalma Deneyimi:**
-  - Tek satır canlı geri sayım (`HH:MM:SS`).
-  - Kapatılana kadar döngüde çalma (istenirse `--no-loop`), **erteleme (snooze)**, **kademeli ses artırma (fade-in)**, ses seviyesi ayarı (`-v`), çalarken başka rastgele parçaya geçme (`[n]`).
-  - Termux'ta otomatik `termux-wake-lock` (uyku modu koruması), `termux-vibrate` ve `termux-notification` desteği.
-- **Kalıcı Ayarlar & Tanılama:**
-  - `~/.config/alarmapp/config` üzerinden varsayılan klasör, ses seviyesi, erteleme ve fade ayarlarını kaydetme (`--save-config`).
-  - `--scan` ile taranan klasörleri ve bulunan parçaları anında kontrol etme, `--test-sound` ile 5 saniyelik ses testi yapma.
+---
 
-## Kurulum
+## Highlights
+
+- **Smart Audio Discovery**:
+  - Automatically scans platform default music folders recursively and deduplicates symlinks (Termux: `Music`, `Download`, `Alarms`, `Ringtones`, `Audio`; Linux/macOS: `XDG_MUSIC_DIR`, `~/Music`, `~/Müzik`, `~/Downloads`).
+  - Supports `.mp3`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.wav`, `.aac`, `.wma`, `.webm`, `.m4b`, `.aiff`, `.alac`, and `.amr` (case-insensitive).
+  - Safely handles filenames containing spaces, apostrophes, and Unicode/Turkish characters.
+  - Supports custom folders (`-m`) or specific local files and YouTube/radio stream URLs (`-f`, with `yt-dlp`).
+- **Fail-Safe Synthetic Fallback Tone**:
+  - If no audio files are found, storage permission is missing, or a file/URL fails at ring time, `alarmAPP` automatically falls back to `mpv`'s built-in synthesized alarm tone (or terminal bell/vibration if `mpv` is unavailable).
+- **Flexible Time Formats**:
+  - Short clock syntax (`alarm 07:30`, `alarm 8:5`), relative timers (`alarm +30m`, `alarm +1h30m`, `alarm +45s`), and legacy flags (`alarm -s 08 -d 30`).
+  - Automatically schedules for **tomorrow** if the target time has already passed today.
+- **Modern Playback Controls**:
+  - Clean single-line live countdown (`HH:MM:SS`).
+  - Loops until dismissed (`--no-loop` optional), interactive **snooze**, **gradual fade-in**, custom volume (`-v`), and live track skip (`n`).
+  - Native Termux integration: automatic `termux-wake-lock`, `termux-vibrate`, and `termux-notification`.
+- **Persistent Config & Diagnostics**:
+  - Save defaults (music directory, volume, snooze duration, fade-in) to `~/.config/alarmapp/config` with `--save-config`.
+  - Inspect scanned folders & discovered tracks with `--scan`, or verify playback with `--test-sound`.
+
+---
+
+## Installation
 
 ```bash
 git clone https://github.com/fenokingtr/alarmAPP.git
@@ -30,81 +48,86 @@ cd alarmAPP
 ./install.sh
 ```
 
-- **Termux:** `alarm` komutu `$PREFIX/bin` altına kurulur ve `mpv` eksikse otomatik kurulur.
-- **Linux / macOS:** `alarm` komutu `~/.local/bin` altına kurulur (özel konum için `./install.sh --prefix /usr/local/bin`).
-- Kaynak klasör artık **silinmez**.
+- **Termux**: Installs `alarm` into `$PREFIX/bin` and automatically installs `mpv` if missing.
+- **Linux / macOS**: Installs `alarm` into `~/.local/bin` (override with `./install.sh --prefix /usr/local/bin`).
 
-### Kaldırma
-
+### Uninstall
 ```bash
 ./install.sh --uninstall
 ```
 
-### Termux İçin Önemli İpucu
-
-Android'deki müzik klasörlerinin (`Music`, `Download` vb.) Termux içinden görülebilmesi için kurulum sonrası bir kez şu komutu çalıştırıp depolama izni verin:
-
+### Termux Setup Tip
+Grant Android shared storage access once so `alarmAPP` can scan `Music`, `Download`, etc.:
 ```bash
 termux-setup-storage
 ```
 
-Opsiyonel Termux paketleri (uyku modu koruması, titreşim ve bildirimler için):
-
+Optional Termux API package for wake-lock, vibration, and Android notifications:
 ```bash
 pkg install termux-api
 ```
 
-## Kullanım Örnekleri
+---
+
+## Usage Examples
 
 ```bash
-# Saat 07:30'a alarm kur (rastgele müzik, kapatana kadar döngü)
+# Set an alarm for 07:30 (random track, loops until dismissed)
 alarm 07:30
 
-# Tek haneli saat/dakika da çalışır (08:05)
+# Single-digit hour/minute shorthand (08:05)
 alarm 8:5
 
-# Eski kullanım (geriye dönük uyumlu)
+# Legacy flag syntax (backward compatible)
 alarm -s 08 -d 30
 
-# 30 dakika sonrası için alarm kur
+# Relative countdown: 30 minutes from now
 alarm +30m
 
-# 1 saat 15 dakika sonrası için, %90 ses ve 10 sn fade-in ile kur
+# 1h 15m from now, 90% volume with a 10-second fade-in
 alarm +1h15m -v 90 --fade 10
 
-# Özel müzik klasörü kullan ve varsayılan olarak kaydet
+# Set a custom music folder and persist as default
 alarm -m /storage/emulated/0/Download --save-config
 
-# Belirli bir dosya veya YouTube/radyo linki çal
-alarm 08:00 -f ~/Music/favori.flac
+# Play a specific audio file or YouTube/radio stream URL
+alarm 08:00 -f ~/Music/favorite.flac
 alarm 08:00 -f "https://www.youtube.com/watch?v=..."
 
-# Müzik yerine doğrudan dahili alarm tonunu kullan
+# Ring directly with the built-in synthetic alarm tone
 alarm 07:00 --tone
 
-# Taranan klasörleri ve bulunan ses dosyalarını kontrol et
+# Inspect scanned folders and discovered tracks
 alarm --scan
 
-# Sesi 5 saniye test et
+# Run a 5-second audio playback test
 alarm --test-sound
 ```
 
-## Alarm Çalarken Kontroller
+---
 
-| Tuş | İşlev |
-| --- | --- |
-| `s` | Alarmı ertele (varsayılan 5 dk, `-z` ile değiştirilebilir) |
-| `n` | Kütüphaneden başka bir rastgele parçaya geç |
-| `q` veya `Enter` | Alarmı kapat |
+## Live Controls While Ringing
 
-## Testler
+| Key | Action |
+| :--- | :--- |
+| `s` | Snooze alarm (default 5 min, configurable via `-z`) |
+| `n` | Skip to another random track from your library |
+| `q` or `Enter` | Dismiss alarm |
 
-Otomatik test paketini çalıştırmak için:
+---
+
+## Testing
 
 ```bash
 ./tests/test_alarm.sh
 ```
 
-## Lisans
+## License
 
-Bu proje MIT lisansı altında lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
+MIT License — see [LICENSE](./LICENSE) for details.
+
+---
+
+<div align="center">
+  <sub>Built by <a href="https://github.com/fenokingtr"><strong>Bedrettin Kökcü (FenoKingTR)</strong></a> · <a href="https://fenokingtr.xyz">fenokingtr.xyz</a></sub>
+</div>
