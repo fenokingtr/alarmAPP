@@ -1,67 +1,1229 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# alarmAPP - Termux, Linux ve macOS uyumlu komut satırı alarm uygulaması
+# Lisans: MIT
+#
 
-music_dir="/storage/emulated/0/Music"
-mp3_files=($music_dir/*.mp3)  # Klasördeki tüm .mp3 dosyalarını al
-selected_mp3=${mp3_files[$RANDOM % ${#mp3_files[@]}]}  # Rastgele bir mp3 dosyası seç
-play_command="play '$selected_mp3'"
+set -u
 
-banner="figlet FenoKingTR"
-bannerhelp="figlet HELP"
-bannerkullanim='\nMPV, bir komut satiri ses oynatıcıdır ve asagidaki kontrolleri kullanır:
+readonly APP_NAME="alarm"
+readonly APP_VERSION="2.0.0"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/alarmapp"
+readonly CONFIG_FILE="${ALARMAPP_CONFIG:-$CONFIG_DIR/config}"
 
-   • '\''q'\'': MPVyi kapatir.
-   • '\''f'\'': Tam ekranda oynatir.
-   • '\''space'\'': Oynatma / duraklatma arasinda geçiş yapar.
-   • '\''j'\'': Geri sarar.
-   • '\''k'\'': İleri sarar.
-   • '\''h'\'': Geri sarar.
-   • '\''l'\'': İleri sarar.
-   • '\''m'\'': Sesi kapatır veya açar.
-   • '\''9'\'': Sesi azaltır.
-   • '\''0'\'': Sesi artırır.
-   • '\''.'\'': Birkaç saniye ileri sarar.
-   • '\'','\'': Birkaç saniye geri sarar.
-'
+# Dahili sentetik alarm tonu (mpv + FFmpeg lavfi, harici dosya gerektirmez)
+readonly FALLBACK_TONE_URI='av://lavfi:aevalsrc=0.4*sin(2*PI*880*t)*lt(mod(t\,1)\,0.22)+0.4*sin(2*PI*1174.66*t)*between(mod(t\,1)\,0.26\,0.48):d=60'
 
-eval $banner
-usage() {
-    clear
-    eval $bannerhelp
-    echo "Kullanım: alarm [-h] [-s saat] [-d dakika]"
-    echo "  -h      Yardım"
-    echo "  -s      Saat Ayarı"
-    echo "  -d      Dakika Ayarı"
-    echo " "
-    echo " BAŞLADIKTAN SONRA BAZI KOMBİNASYONLAR"
-    echo "Daha fazla bilgi için https://mpv.io/manual/master/"
-    echo -e "$bannerkullanim"
+# Varsayılan ayarlar
+DEFAULT_VOLUME=80
+DEFAULT_LOOP=1
+DEFAULT_SNOOZE_MINUTES=5
+DEFAULT_FADE_SECONDS=15
+
+# Çalışma zamanı ayarları
+CONFIG_MUSIC_DIR=""
+VOLUME="$DEFAULT_VOLUME"
+LOOP="$DEFAULT_LOOP"
+SNOOZE_MINUTES="$DEFAULT_SNOOZE_MINUTES"
+FADE_SECONDS="$DEFAULT_FADE_SECONDS"
+FORCE_TONE=0
+
+# CLI bayrak takibi
+CLI_MUSIC_DIRS=()
+CLI_FILE=""
+CLI_HOUR=""
+CLI_MINUTE=""
+CLI_POSITIONAL_TIME=""
+ACTION_SCAN=0
+ACTION_TEST_SOUND=0
+ACTION_SAVE_CONFIG=0
+ACTION_SHOW_CONFIG=0
+
+# Durum değişkenleri
+MUSIC_FILES=()
+SCANNED_DIRS=()
+MISSING_DIRS=()
+CURRENT_PLAYER_PID=""
+WAKE_LOCK_ACQUIRED=0
+CURSOR_HIDDEN=0
+LAST_PLAYED_INDEX=-1
+
+# Renkler (TTY değilse veya NO_COLOR ayarlıysa devre dışı)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_RED=$'\033[31m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_CYAN=$'\033[36m'
+else
+    C_RESET=""
+    C_BOLD=""
+    C_DIM=""
+    C_RED=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_CYAN=""
+fi
+
+# ---------------------------------------------------------------------------
+# Yardımcı fonksiyonlar
+# ---------------------------------------------------------------------------
+
+log_info()  { printf '%s[BİLGİ]%s %s\n'  "$C_CYAN"   "$C_RESET" "$*"; }
+log_ok()    { printf '%s[TAMAM]%s %s\n'  "$C_GREEN"  "$C_RESET" "$*"; }
+log_warn()  { printf '%s[UYARI]%s %s\n'  "$C_YELLOW" "$C_RESET" "$*" >&2; }
+log_error() { printf '%s[HATA]%s %s\n'   "$C_RED"    "$C_RESET" "$*" >&2; }
+
+is_termux() {
+    [[ -n "${TERMUX_VERSION:-}" || -d "/data/data/com.termux/files/usr" ]]
 }
 
-while getopts "hs:d:" option
-do
-    case "${option}"
-    in
-        h) usage
-           exit;;
-        s) alarm_hour=${OPTARG};;
-        d) alarm_minute=${OPTARG};;
-        *) usage
-           exit 1;;
-    esac
-done
+is_macos() {
+    [[ "$(uname -s 2>/dev/null || echo "")" == "Darwin" ]]
+}
 
-while true
-do
-    now=$(date +"%H:%M")
-    if [ "$now" == "$alarm_hour:$alarm_minute" ]; then
-        echo "Alarm çalıyor!"
-        eval $play_command
-        break
+get_platform_name() {
+    if is_termux; then
+        printf 'Termux (Android)'
+    elif is_macos; then
+        printf 'macOS'
     else
-        diff=$(($(date -d "$alarm_hour:$alarm_minute" +%s) - $(date -d "$now" +%s)))
-        diff_hours=$(($diff / 3600))
-        diff_minutes=$((($diff % 3600) / 60))
-        echo "Alarm $diff_hours saat $diff_minutes dakika sonra çalacak."
+        printf 'Linux'
     fi
-    sleep 1
-done
+}
+
+is_url() {
+    [[ "$1" =~ ^https?:// ]]
+}
+
+is_non_neg_int() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+stop_player() {
+    if [[ -n "$CURRENT_PLAYER_PID" ]]; then
+        if kill -0 "$CURRENT_PLAYER_PID" 2>/dev/null; then
+            kill "$CURRENT_PLAYER_PID" 2>/dev/null || true
+            wait "$CURRENT_PLAYER_PID" 2>/dev/null || true
+        fi
+        CURRENT_PLAYER_PID=""
+    fi
+}
+
+acquire_wake_lock() {
+    if is_termux && command -v termux-wake-lock >/dev/null 2>&1; then
+        if termux-wake-lock >/dev/null 2>&1; then
+            WAKE_LOCK_ACQUIRED=1
+        fi
+    fi
+}
+
+release_wake_lock() {
+    if [[ "$WAKE_LOCK_ACQUIRED" -eq 1 ]] && command -v termux-wake-unlock >/dev/null 2>&1; then
+        termux-wake-unlock >/dev/null 2>&1 || true
+        WAKE_LOCK_ACQUIRED=0
+    fi
+}
+
+cleanup() {
+    stop_player
+    release_wake_lock
+    if [[ "$CURSOR_HIDDEN" -eq 1 && -t 1 ]]; then
+        tput cnorm 2>/dev/null || printf '\033[?25h'
+        CURSOR_HIDDEN=0
+    fi
+}
+
+on_interrupt() {
+    printf '\n'
+    log_info "Alarm iptal edildi."
+    cleanup
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_interrupt INT TERM
+
+print_banner() {
+    if command -v figlet >/dev/null 2>&1; then
+        printf '%s' "$C_CYAN"
+        figlet "AlarmAPP"
+        printf '%s\n' "$C_RESET"
+    else
+        printf '%s' "$C_CYAN$C_BOLD"
+        cat <<'EOF'
+   _   _                     _   ___ ___
+  /_\ | |__ _ _ _ _ __      /_\ | _ \ _ \
+ / _ \| / _` | '_| '  \    / _ \|  _/  _/
+/_/ \_\_\__,_|_| |_|_|_|  /_/ \_\_| |_|
+EOF
+        printf '%s\n' "$C_RESET"
+    fi
+}
+
+usage() {
+    cat <<EOF
+${C_BOLD}${APP_NAME} v${APP_VERSION}${C_RESET} - Termux, Linux ve macOS uyumlu komut satırı alarm uygulaması
+
+${C_BOLD}KULLANIM:${C_RESET}
+  alarm <SAAT:DAKİKA> [seçenekler]      Örn: alarm 07:30  veya  alarm 8:5
+  alarm +<SÜRE> [seçenekler]            Örn: alarm +30m, alarm +1h30m, alarm +45s
+  alarm -s <SAAT> [-d <DAKİKA>] [...]   Eski kullanım (geriye dönük uyumlu)
+
+${C_BOLD}ZAMAN SEÇENEKLERİ:${C_RESET}
+  -s, --hour <0-23>          Alarm saati
+  -d, --minute <0-59>        Alarm dakikası (-s ile birlikte, varsayılan: 00)
+
+${C_BOLD}MÜZİK VE SES SEÇENEKLERİ:${C_RESET}
+  -m, --music-dir <KLASÖR>   Müzik taranacak klasör (birden fazla kez verilebilir)
+  -f, --file <DOSYA|URL>     Belirli bir ses dosyası veya URL/YouTube linki çal
+  -v, --volume <0-130>       Ses seviyesi (varsayılan: ${DEFAULT_VOLUME})
+  -z, --snooze <DAKİKA>      Erteleme (snooze) süresi (varsayılan: ${DEFAULT_SNOOZE_MINUTES})
+  --fade <SANİYE>            Kademeli ses artırma süresi, 0=kapalı (varsayılan: ${DEFAULT_FADE_SECONDS})
+  --no-fade                  Kademeli ses artırmayı kapat
+  --no-loop                  Müziği yalnızca bir kez çal (varsayılan: kapatana kadar döngü)
+  --tone                     Müzik yerine doğrudan dahili sentetik alarm tonunu çal
+
+${C_BOLD}TANILAMA VE AYARLAR:${C_RESET}
+  --scan                     Müzik klasörlerini tara ve bulunan parçaları raporla
+  --test-sound               Seçilen sesi (veya dahili tonu) 5 saniye test et
+  --save-config              Mevcut ayarları kalıcı olarak kaydet (${CONFIG_FILE})
+  --show-config              Kayıtlı ayarları göster
+  -h, --help                 Bu yardım mesajını göster
+  -V, --version              Sürüm bilgisini göster
+
+${C_BOLD}ÇALARKEN KONTROLLER:${C_RESET}
+  [s]       Alarmı ertele (snooze)
+  [n]       Başka bir rastgele parça çal
+  [q/Enter] Alarmı kapat
+
+${C_BOLD}ÖRNEKLER:${C_RESET}
+  alarm 07:30
+  alarm +25m -v 90 --fade 10
+  alarm -s 8 -d 5 -m ~/Music
+  alarm 08:00 -f "https://www.youtube.com/watch?v=..."
+  alarm --scan
+  alarm -m /storage/emulated/0/Music -v 85 --save-config
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Yapılandırma dosyası (güvenli anahtar=değer ayrıştırıcı, source kullanmaz)
+# ---------------------------------------------------------------------------
+
+load_config() {
+    [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]] || return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # Yorumları ve boş satırları atla
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        # Baş/son boşlukları temizle
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        # Çift/tek tırnak sarılıysa soy
+        if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+            val="${val#\"}"
+            val="${val%\"}"
+        elif [[ "$val" == \'*\' && "$val" == *\' ]]; then
+            val="${val#\'}"
+            val="${val%\'}"
+        fi
+        case "$key" in
+            MUSIC_DIR)
+                CONFIG_MUSIC_DIR="$val"
+                ;;
+            VOLUME)
+                if is_non_neg_int "$val" && (( 10#$val <= 130 )); then
+                    VOLUME="$((10#$val))"
+                fi
+                ;;
+            LOOP)
+                if [[ "$val" == "0" || "$val" == "1" ]]; then
+                    LOOP="$val"
+                fi
+                ;;
+            SNOOZE_MINUTES)
+                if is_non_neg_int "$val" && (( 10#$val >= 1 && 10#$val <= 120 )); then
+                    SNOOZE_MINUTES="$((10#$val))"
+                fi
+                ;;
+            FADE_SECONDS)
+                if is_non_neg_int "$val" && (( 10#$val <= 300 )); then
+                    FADE_SECONDS="$((10#$val))"
+                fi
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
+save_config() {
+    local save_dir="$CONFIG_MUSIC_DIR"
+    if [[ "${#CLI_MUSIC_DIRS[@]}" -gt 0 ]]; then
+        save_dir="${CLI_MUSIC_DIRS[0]}"
+    fi
+
+    mkdir -p "$(dirname "$CONFIG_FILE")" || {
+        log_error "Ayar klasörü oluşturulamadı: $(dirname "$CONFIG_FILE")"
+        return 1
+    }
+
+    {
+        printf '# alarmAPP yapılandırma dosyası\n'
+        printf 'MUSIC_DIR=%s\n' "$save_dir"
+        printf 'VOLUME=%s\n' "$VOLUME"
+        printf 'LOOP=%s\n' "$LOOP"
+        printf 'SNOOZE_MINUTES=%s\n' "$SNOOZE_MINUTES"
+        printf 'FADE_SECONDS=%s\n' "$FADE_SECONDS"
+    } > "$CONFIG_FILE"
+
+    CONFIG_MUSIC_DIR="$save_dir"
+    log_ok "Ayarlar kaydedildi: $CONFIG_FILE"
+    show_config
+}
+
+show_config() {
+    printf '%sKayıtlı Ayarlar%s (%s):\n' "$C_BOLD" "$C_RESET" "$CONFIG_FILE"
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        printf '  (Henüz ayar dosyası yok; varsayılanlar kullanılıyor)\n'
+    fi
+    printf '  Müzik klasörü : %s\n' "${CONFIG_MUSIC_DIR:-(Otomatik tarama)}"
+    printf '  Ses seviyesi  : %s%%\n' "$VOLUME"
+    printf '  Döngü         : %s\n' "$([[ "$LOOP" -eq 1 ]] && echo "Açık" || echo "Kapalı")"
+    printf '  Erteleme      : %s dakika\n' "$SNOOZE_MINUTES"
+    printf '  Ses artırma   : %s\n' "$([[ "$FADE_SECONDS" -gt 0 ]] && echo "${FADE_SECONDS} saniye" || echo "Kapalı")"
+}
+
+# ---------------------------------------------------------------------------
+# Zaman ayrıştırma ve hesaplama (GNU & BSD/macOS uyumlu)
+# ---------------------------------------------------------------------------
+
+format_epoch() {
+    local epoch="$1"
+    local fmt="${2:-%H:%M:%S}"
+    # GNU date
+    if date -d "@$epoch" "+$fmt" >/dev/null 2>&1; then
+        date -d "@$epoch" "+$fmt"
+    # BSD / macOS date
+    elif date -r "$epoch" "+$fmt" >/dev/null 2>&1; then
+        date -r "$epoch" "+$fmt"
+    else
+        printf '%s' "$epoch"
+    fi
+}
+
+format_duration() {
+    local total="$1"
+    (( total < 0 )) && total=0
+    local h=$(( total / 3600 ))
+    local m=$(( (total % 3600) / 60 ))
+    local s=$(( total % 60 ))
+    printf '%02d:%02d:%02d' "$h" "$m" "$s"
+}
+
+# Girdi: "+30m", "+1h30m", "+45s", "+1h15m20s" -> stdout'a toplam saniye yazar
+parse_relative_duration() {
+    local input="$1"
+    local rest="${input#+}"
+    rest="$(printf '%s' "$rest" | tr '[:upper:]' '[:lower:]')"
+    local total=0
+    local matched=0
+
+    if [[ -z "$rest" ]]; then
+        return 1
+    fi
+
+    while [[ -n "$rest" ]]; do
+        if [[ "$rest" =~ ^([0-9]+)([hms])(.*)$ ]]; then
+            local num="${BASH_REMATCH[1]}"
+            local unit="${BASH_REMATCH[2]}"
+            rest="${BASH_REMATCH[3]}"
+            matched=1
+            case "$unit" in
+                h) total=$(( total + 10#$num * 3600 )) ;;
+                m) total=$(( total + 10#$num * 60 )) ;;
+                s) total=$(( total + 10#$num )) ;;
+            esac
+        else
+            return 1
+        fi
+    done
+
+    if [[ "$matched" -eq 0 || "$total" -le 0 ]]; then
+        return 1
+    fi
+
+    printf '%d' "$total"
+}
+
+# Hedef zamanı (epoch) hesaplar; TARGET_EPOCH ve TARGET_LABEL değişkenlerini doldurur
+compute_target_time() {
+    local now_epoch
+    now_epoch="$(date +%s)"
+
+    # 1) Göreceli süre (+30m, +1h15m, +10s)
+    if [[ -n "$CLI_POSITIONAL_TIME" && "$CLI_POSITIONAL_TIME" == +* ]]; then
+        local offset
+        if ! offset="$(parse_relative_duration "$CLI_POSITIONAL_TIME")"; then
+            log_error "Geçersiz süre biçimi: '$CLI_POSITIONAL_TIME' (Örnekler: +30m, +1h30m, +45s)"
+            return 1
+        fi
+        TARGET_EPOCH=$(( now_epoch + offset ))
+        local target_hms
+        target_hms="$(format_epoch "$TARGET_EPOCH" "%H:%M:%S")"
+        TARGET_LABEL="${target_hms} (+$(format_duration "$offset"))"
+        return 0
+    fi
+
+    # 2) HH:MM konumsal argüman
+    if [[ -n "$CLI_POSITIONAL_TIME" ]]; then
+        if [[ "$CLI_POSITIONAL_TIME" =~ ^([0-9]{1,2}):([0-9]{1,2})$ ]]; then
+            CLI_HOUR="${BASH_REMATCH[1]}"
+            CLI_MINUTE="${BASH_REMATCH[2]}"
+        else
+            log_error "Geçersiz zaman biçimi: '$CLI_POSITIONAL_TIME' (Örnekler: 07:30, 8:5, +30m)"
+            return 1
+        fi
+    fi
+
+    # 3) -s / -d kontrolü
+    if [[ -z "$CLI_HOUR" && -z "$CLI_MINUTE" ]]; then
+        log_error "Alarm zamanı belirtilmedi. Örnek: alarm 07:30  veya  alarm +30m  veya  alarm -s 07 -d 30"
+        return 1
+    fi
+
+    if [[ -z "$CLI_HOUR" ]]; then
+        log_error "Saat (-s) belirtilmeden yalnızca dakika (-d) verilemez."
+        return 1
+    fi
+
+    if [[ -z "$CLI_MINUTE" ]]; then
+        CLI_MINUTE="0"
+    fi
+
+    if ! is_non_neg_int "$CLI_HOUR" || ! is_non_neg_int "$CLI_MINUTE"; then
+        log_error "Saat ve dakika sayısal olmalıdır: saat='$CLI_HOUR', dakika='$CLI_MINUTE'"
+        return 1
+    fi
+
+    local target_h=$((10#$CLI_HOUR))
+    local target_m=$((10#$CLI_MINUTE))
+
+    if (( target_h > 23 || target_m > 59 )); then
+        log_error "Saat 0-23, dakika 0-59 arasında olmalıdır: $(printf '%02d:%02d' "$target_h" "$target_m")"
+        return 1
+    fi
+
+    local cur_h cur_m cur_s now_sec target_sec diff day_tag
+    cur_h=$((10#$(date +%H)))
+    cur_m=$((10#$(date +%M)))
+    cur_s=$((10#$(date +%S)))
+
+    now_sec=$(( cur_h * 3600 + cur_m * 60 + cur_s ))
+    target_sec=$(( target_h * 3600 + target_m * 60 ))
+    diff=$(( target_sec - now_sec ))
+
+    day_tag="Bugün"
+    if (( diff <= 0 )); then
+        diff=$(( diff + 86400 ))
+        day_tag="Yarın"
+    fi
+
+    TARGET_EPOCH=$(( now_epoch + diff ))
+    TARGET_LABEL="$(printf '%02d:%02d (%s)' "$target_h" "$target_m" "$day_tag")"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Müzik tarama ve keşif (alt klasörler, tüm formatlar, tekilleştirme)
+# ---------------------------------------------------------------------------
+
+read_xdg_music_dir() {
+    if [[ -n "${XDG_MUSIC_DIR:-}" ]]; then
+        printf '%s\n' "$XDG_MUSIC_DIR"
+        return
+    fi
+    local user_dirs="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs"
+    if [[ -f "$user_dirs" && -r "$user_dirs" ]]; then
+        local line val
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^XDG_MUSIC_DIR=\"?([^\"]+)\"?$ ]]; then
+                val="${BASH_REMATCH[1]}"
+                val="${val/\$HOME/$HOME}"
+                printf '%s\n' "$val"
+                return
+            fi
+        done < "$user_dirs"
+    fi
+}
+
+check_termux_storage_hint() {
+    if is_termux; then
+        if [[ ! -d "$HOME/storage" && ! -r "/storage/emulated/0/Music" ]]; then
+            log_warn "Termux depolama izni verilmemiş görünüyor!"
+            log_warn "Android müzik klasörlerine erişmek için şu komutu çalıştırın: termux-setup-storage"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+add_candidate_dir() {
+    local dir="$1"
+    [[ -n "$dir" ]] || return 0
+    # Tilde genişletme
+    dir="${dir/#\~/$HOME}"
+
+    if [[ ! -d "$dir" || ! -r "$dir" ]]; then
+        MISSING_DIRS+=("$dir")
+        return 0
+    fi
+
+    local canon
+    canon="$(cd "$dir" 2>/dev/null && pwd -P)" || return 0
+
+    local existing
+    for existing in "${SCANNED_DIRS[@]+"${SCANNED_DIRS[@]}"}"; do
+        [[ "$existing" == "$canon" ]] && return 0
+    done
+
+    SCANNED_DIRS+=("$canon")
+}
+
+collect_default_dirs() {
+    if is_termux; then
+        add_candidate_dir "$HOME/storage/music"
+        add_candidate_dir "/storage/emulated/0/Music"
+        add_candidate_dir "$HOME/storage/downloads"
+        add_candidate_dir "/storage/emulated/0/Download"
+        add_candidate_dir "/storage/emulated/0/Alarms"
+        add_candidate_dir "/storage/emulated/0/Ringtones"
+        add_candidate_dir "/storage/emulated/0/Notifications"
+        add_candidate_dir "/storage/emulated/0/Audio"
+        add_candidate_dir "$HOME/Music"
+        add_candidate_dir "$HOME/Downloads"
+    else
+        local xdg_dir
+        xdg_dir="$(read_xdg_music_dir)"
+        [[ -n "$xdg_dir" ]] && add_candidate_dir "$xdg_dir"
+        add_candidate_dir "$HOME/Music"
+        add_candidate_dir "$HOME/Müzik"
+        add_candidate_dir "$HOME/Downloads"
+        add_candidate_dir "$HOME/İndirilenler"
+    fi
+}
+
+scan_dirs_for_audio() {
+    MUSIC_FILES=()
+    local dir file
+    for dir in "${SCANNED_DIRS[@]+"${SCANNED_DIRS[@]}"}"; do
+        while IFS= read -r -d '' file; do
+            [[ -r "$file" ]] && MUSIC_FILES+=("$file")
+        done < <(
+            find "$dir" -maxdepth 6 \( -type f -o -type l \) \( \
+                -iname '*.mp3'  -o -iname '*.m4a'  -o -iname '*.flac' -o \
+                -iname '*.ogg'  -o -iname '*.opus' -o -iname '*.wav'  -o \
+                -iname '*.aac'  -o -iname '*.wma'  -o -iname '*.webm' -o \
+                -iname '*.m4b'  -o -iname '*.aiff' -o -iname '*.aif'  -o \
+                -iname '*.alac' -o -iname '*.amr' \
+            \) -print0 2>/dev/null
+        )
+    done
+}
+
+discover_music() {
+    SCANNED_DIRS=()
+    MISSING_DIRS=()
+    MUSIC_FILES=()
+
+    if [[ "${#CLI_MUSIC_DIRS[@]}" -gt 0 ]]; then
+        local d
+        for d in "${CLI_MUSIC_DIRS[@]}"; do
+            add_candidate_dir "$d"
+        done
+        scan_dirs_for_audio
+        return 0
+    fi
+
+    if [[ -n "$CONFIG_MUSIC_DIR" ]]; then
+        add_candidate_dir "$CONFIG_MUSIC_DIR"
+        scan_dirs_for_audio
+        if [[ "${#MUSIC_FILES[@]}" -gt 0 ]]; then
+            return 0
+        fi
+        log_warn "Kayıtlı müzik klasöründe ses dosyası bulunamadı ($CONFIG_MUSIC_DIR); varsayılan klasörler de taranıyor..."
+    fi
+
+    collect_default_dirs
+    scan_dirs_for_audio
+    return 0
+}
+
+pick_random_track() {
+    local count="${#MUSIC_FILES[@]}"
+    if (( count == 0 )); then
+        return 1
+    fi
+
+    local idx
+    if (( count == 1 )); then
+        idx=0
+    else
+        # 32767 üzeri kütüphanelerde de eşit dağılım sağla ve bir önceki parçayı tekrarlama
+        local tries=0
+        while :; do
+            idx=$(( (RANDOM * 32768 + RANDOM) % count ))
+            if [[ "$idx" -ne "$LAST_PLAYED_INDEX" || "$tries" -ge 5 ]]; then
+                break
+            fi
+            tries=$((tries + 1))
+        done
+    fi
+
+    LAST_PLAYED_INDEX="$idx"
+    printf '%s' "${MUSIC_FILES[$idx]}"
+}
+
+# ---------------------------------------------------------------------------
+# Bildirim, titreşim ve oynatma
+# ---------------------------------------------------------------------------
+
+notify_alarm() {
+    local title="$1"
+    local body="$2"
+
+    if is_termux; then
+        if command -v termux-notification >/dev/null 2>&1; then
+            termux-notification --id alarmapp --title "$title" --content "$body" >/dev/null 2>&1 || true
+        fi
+        if command -v termux-vibrate >/dev/null 2>&1; then
+            termux-vibrate -d 800 -f >/dev/null 2>&1 || true
+        fi
+    elif is_macos; then
+        if command -v osascript >/dev/null 2>&1; then
+            osascript -e "display notification \"${body//\"/\\\"}\" with title \"${title//\"/\\\"}\"" >/dev/null 2>&1 || true
+        fi
+    else
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -u critical "$title" "$body" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+build_mpv_args() {
+    local loop_mode="$1"
+    local fade_sec="$2"
+    MPV_CMD=(mpv --no-video --no-terminal --really-quiet "--volume=$VOLUME")
+
+    if [[ "$loop_mode" -eq 1 ]]; then
+        MPV_CMD+=(--loop-file=inf)
+    fi
+
+    if (( fade_sec > 0 )); then
+        MPV_CMD+=("--af=lavfi=[afade=t=in:st=0:d=${fade_sec}]")
+    fi
+
+    # Testler veya ileri seviye kullanıcılar için ek mpv argümanları (örn: --ao=null)
+    if [[ -n "${ALARM_MPV_EXTRA_ARGS:-}" ]]; then
+        local extra_arr=()
+        read -r -a extra_arr <<< "$ALARM_MPV_EXTRA_ARGS"
+        MPV_CMD+=("${extra_arr[@]}")
+    fi
+}
+
+start_mpv_source() {
+    local target="$1"
+    local loop_mode="$2"
+    local fade_sec="$3"
+
+    stop_player
+
+    if ! command -v mpv >/dev/null 2>&1; then
+        return 127
+    fi
+
+    build_mpv_args "$loop_mode" "$fade_sec"
+    MPV_CMD+=("$target")
+
+    "${MPV_CMD[@]}" </dev/null >/dev/null 2>&1 &
+    CURRENT_PLAYER_PID=$!
+    return 0
+}
+
+start_terminal_bell_fallback() {
+    stop_player
+    log_warn "mpv kullanılamıyor; son çare olarak terminal zili/titreşim çalınıyor!"
+    (
+        while :; do
+            printf '\a'
+            if is_termux && command -v termux-vibrate >/dev/null 2>&1; then
+                termux-vibrate -d 500 -f >/dev/null 2>&1 || true
+            fi
+            sleep 1
+        done
+    ) &
+    CURRENT_PLAYER_PID=$!
+}
+
+# İlk başlatmada ses kaynağını doğrula ve kullanıcıyı bilgilendir
+validate_audio_setup() {
+    if ! command -v mpv >/dev/null 2>&1; then
+        log_warn "'mpv' bulunamadı! Alarm çaldığında yalnızca terminal zili/titreşim çalışacak."
+        log_warn "Kurulum için: $(is_termux && echo 'pkg install mpv' || echo 'paket yöneticinizden mpv kurun')"
+    fi
+
+    if [[ "$FORCE_TONE" -eq 1 ]]; then
+        log_info "Ses kaynağı: Dahili sentetik alarm tonu (--tone)"
+        return 0
+    fi
+
+    if [[ -n "$CLI_FILE" ]]; then
+        if is_url "$CLI_FILE"; then
+            log_info "Ses kaynağı (URL): $CLI_FILE"
+            if ! command -v yt-dlp >/dev/null 2>&1 && ! command -v youtube-dl >/dev/null 2>&1; then
+                if [[ "$CLI_FILE" =~ (youtube\.com|youtu\.be|soundcloud\.com|music\.youtube\.com) ]]; then
+                    log_warn "'yt-dlp' kurulu değil; YouTube/stream linki çalamazsa otomatik olarak dahili alarm tonuna geçilecek."
+                fi
+            fi
+            return 0
+        fi
+
+        local expanded="${CLI_FILE/#\~/$HOME}"
+        CLI_FILE="$expanded"
+        if [[ ! -f "$CLI_FILE" || ! -r "$CLI_FILE" ]]; then
+            log_error "Belirtilen ses dosyası bulunamadı veya okunamıyor: $CLI_FILE"
+            return 1
+        fi
+        log_info "Ses kaynağı (Dosya): $(basename "$CLI_FILE")"
+        return 0
+    fi
+
+    check_termux_storage_hint || true
+    discover_music
+
+    if [[ "${#MUSIC_FILES[@]}" -gt 0 ]]; then
+        log_ok "${#SCANNED_DIRS[@]} klasörde toplam ${#MUSIC_FILES[@]} ses dosyası bulundu (rastgele seçilecek)."
+    else
+        log_warn "Taranan klasörlerde hiç ses dosyası bulunamadı!"
+        if [[ "${#SCANNED_DIRS[@]}" -gt 0 ]]; then
+            log_warn "Taranan klasörler: ${SCANNED_DIRS[*]}"
+        else
+            log_warn "Erişilebilir müzik klasörü bulunamadı."
+        fi
+        log_info "Yine de uyanabilmeniz için dahili sentetik alarm tonu kullanılacak."
+        log_info "İpucu: 'alarm --scan' ile tarama durumunu görebilir veya '-m <klasör>' ile yol belirtebilirsiniz."
+    fi
+    return 0
+}
+
+# Çalma anında seçili kaynağı başlatır; hata olursa yerel müzik veya dahili tona düşer
+start_alarm_playback() {
+    local mode="tone"
+    local source_uri="$FALLBACK_TONE_URI"
+    local display_name="Dahili Alarm Tonu"
+
+    if [[ "$FORCE_TONE" -eq 0 ]]; then
+        if [[ -n "$CLI_FILE" ]]; then
+            if is_url "$CLI_FILE"; then
+                mode="url"
+                source_uri="$CLI_FILE"
+                display_name="$CLI_FILE"
+            elif [[ -f "$CLI_FILE" && -r "$CLI_FILE" ]]; then
+                mode="file"
+                source_uri="$CLI_FILE"
+                display_name="$(basename "$CLI_FILE")"
+            else
+                log_warn "Seçilen dosya artık mevcut değil: $CLI_FILE — dahili tona geçiliyor."
+            fi
+        else
+            # Çalma anında listeyi taze tut (boşsa yeniden dene)
+            if [[ "${#MUSIC_FILES[@]}" -eq 0 ]]; then
+                discover_music
+            fi
+            local chosen
+            if chosen="$(pick_random_track)" && [[ -r "$chosen" ]]; then
+                mode="library"
+                source_uri="$chosen"
+                display_name="$(basename "$chosen")"
+            fi
+        fi
+    fi
+
+    CURRENT_PLAYING_MODE="$mode"
+    CURRENT_PLAYING_NAME="$display_name"
+
+    if ! start_mpv_source "$source_uri" "$LOOP" "$FADE_SECONDS"; then
+        start_terminal_bell_fallback
+        CURRENT_PLAYING_MODE="bell"
+        CURRENT_PLAYING_NAME="Terminal Zili"
+        return 0
+    fi
+
+    # mpv'nin ilk 1 saniyede hemen çöküp çökmediğini kontrol et (bozuk dosya / çevrimdışı URL)
+    local check_step=0
+    local wait_limit=10
+    [[ "$mode" == "url" ]] && wait_limit=25
+    while (( check_step < wait_limit )); do
+        if ! kill -0 "$CURRENT_PLAYER_PID" 2>/dev/null; then
+            local exit_code=0
+            wait "$CURRENT_PLAYER_PID" 2>/dev/null || exit_code=$?
+            CURRENT_PLAYER_PID=""
+            # Döngü kapalıyken kısa bir ses dosyası başarıyla bitmiş olabilir
+            if [[ "$LOOP" -eq 0 && "$exit_code" -eq 0 ]]; then
+                return 2
+            fi
+            log_warn "Ses kaynağı oynatılamadı ($display_name)!"
+            if [[ "$mode" == "library" && "${#MUSIC_FILES[@]}" -gt 1 ]]; then
+                local retry_track
+                if retry_track="$(pick_random_track)" && [[ -r "$retry_track" && "$retry_track" != "$source_uri" ]]; then
+                    log_info "Başka bir yerel parça deneniyor: $(basename "$retry_track")"
+                    if start_mpv_source "$retry_track" "$LOOP" "$FADE_SECONDS"; then
+                        sleep 0.6
+                        if kill -0 "$CURRENT_PLAYER_PID" 2>/dev/null; then
+                            CURRENT_PLAYING_MODE="library"
+                            CURRENT_PLAYING_NAME="$(basename "$retry_track")"
+                            return 0
+                        fi
+                        wait "$CURRENT_PLAYER_PID" 2>/dev/null || true
+                        CURRENT_PLAYER_PID=""
+                    fi
+                fi
+            fi
+
+            log_warn "Yedek dahili alarm tonuna geçiliyor!"
+            if [[ "$mode" != "tone" ]]; then
+                CURRENT_PLAYING_MODE="tone"
+                CURRENT_PLAYING_NAME="Dahili Alarm Tonu (Yedek)"
+                if ! start_mpv_source "$FALLBACK_TONE_URI" "$LOOP" "$FADE_SECONDS"; then
+                    start_terminal_bell_fallback
+                    CURRENT_PLAYING_MODE="bell"
+                    CURRENT_PLAYING_NAME="Terminal Zili"
+                fi
+            else
+                start_terminal_bell_fallback
+                CURRENT_PLAYING_MODE="bell"
+                CURRENT_PLAYING_NAME="Terminal Zili"
+            fi
+            return 0
+        fi
+        sleep 0.1
+        check_step=$((check_step + 1))
+    done
+
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Tanılama (--scan) ve Ses Testi (--test-sound)
+# ---------------------------------------------------------------------------
+
+run_scan() {
+    printf '%s%s v%s — Müzik Tarama Raporu%s\n' "$C_BOLD" "$APP_NAME" "$APP_VERSION" "$C_RESET"
+    printf 'Platform : %s\n' "$(get_platform_name)"
+    printf 'Ayarlar  : %s\n\n' "$CONFIG_FILE"
+
+    check_termux_storage_hint || true
+    discover_music
+
+    printf '%sBağımlılık Durumu:%s\n' "$C_BOLD" "$C_RESET"
+    local dep
+    for dep in mpv yt-dlp figlet; do
+        if command -v "$dep" >/dev/null 2>&1; then
+            printf '  %s✔%s %s (%s)\n' "$C_GREEN" "$C_RESET" "$dep" "$(command -v "$dep")"
+        else
+            local tag="opsiyonel"
+            [[ "$dep" == "mpv" ]] && tag="gerekli"
+            printf '  %s✘%s %s (%s)\n' "$C_YELLOW" "$C_RESET" "$dep" "$tag"
+        fi
+    done
+    if is_termux; then
+        for dep in termux-wake-lock termux-vibrate termux-notification; do
+            if command -v "$dep" >/dev/null 2>&1; then
+                printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$dep"
+            else
+                printf '  %s-%s %s (termux-api opsiyonel)\n' "$C_DIM" "$C_RESET" "$dep"
+            fi
+        done
+    fi
+
+    printf '\n%sTaranan Klasörler (%d):%s\n' "$C_BOLD" "${#SCANNED_DIRS[@]}" "$C_RESET"
+    if [[ "${#SCANNED_DIRS[@]}" -eq 0 ]]; then
+        printf '  (Hiç erişilebilir klasör bulunamadı)\n'
+    else
+        local d
+        for d in "${SCANNED_DIRS[@]}"; do
+            printf '  %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$d"
+        done
+    fi
+
+    if [[ "${#MISSING_DIRS[@]}" -gt 0 ]]; then
+        printf '\n%sBulunamayan / Okunamayan Klasörler:%s\n' "$C_DIM" "$C_RESET"
+        local m
+        for m in "${MISSING_DIRS[@]}"; do
+            printf '  %s-%s %s\n' "$C_DIM" "$C_RESET" "$m"
+        done
+    fi
+
+    printf '\n%sBulunan Ses Dosyaları: %d%s\n' "$C_BOLD" "${#MUSIC_FILES[@]}" "$C_RESET"
+    if [[ "${#MUSIC_FILES[@]}" -eq 0 ]]; then
+        log_warn "Hiç ses dosyası bulunamadı. Alarm çaldığında dahili sentetik alarm tonu kullanılacak."
+        printf '  Özel bir klasör tanımlamak için: alarm -m /klasor/yolu --save-config\n'
+    else
+        local limit=10
+        (( ${#MUSIC_FILES[@]} < limit )) && limit=${#MUSIC_FILES[@]}
+        local i=0
+        while (( i < limit )); do
+            printf '  %2d. %s\n' "$((i + 1))" "${MUSIC_FILES[$i]}"
+            i=$((i + 1))
+        done
+        if (( ${#MUSIC_FILES[@]} > limit )); then
+            printf '  ... ve %d dosya daha.\n' "$(( ${#MUSIC_FILES[@]} - limit ))"
+        fi
+    fi
+}
+
+run_test_sound() {
+    validate_audio_setup || return 1
+    log_info "Ses testi başlatılıyor (5 saniye sürecek; durdurmak için bir tuşa basın)..."
+
+    local orig_loop="$LOOP"
+    local orig_fade="$FADE_SECONDS"
+    LOOP=0
+    (( FADE_SECONDS > 3 )) && FADE_SECONDS=2
+
+    start_alarm_playback || true
+    log_ok "Çalınıyor: $CURRENT_PLAYING_NAME (Ses: ${VOLUME}%)"
+
+    local elapsed=0
+    while (( elapsed < 5 )); do
+        if [[ -n "$CURRENT_PLAYER_PID" ]] && ! kill -0 "$CURRENT_PLAYER_PID" 2>/dev/null; then
+            break
+        fi
+        if [[ -t 0 ]]; then
+            if read -r -t 1 -n 1 _ 2>/dev/null; then
+                break
+            fi
+        else
+            sleep 1
+        fi
+        elapsed=$((elapsed + 1))
+    done
+
+    stop_player
+    LOOP="$orig_loop"
+    FADE_SECONDS="$orig_fade"
+    log_ok "Ses testi tamamlandı."
+}
+
+# ---------------------------------------------------------------------------
+# Ana geri sayım ve çalma döngüsü
+# ---------------------------------------------------------------------------
+
+run_countdown() {
+    if [[ -t 1 ]]; then
+        tput civis 2>/dev/null || printf '\033[?25l'
+        CURSOR_HIDDEN=1
+    fi
+
+    while :; do
+        local now_epoch remaining
+        now_epoch="$(date +%s)"
+        remaining=$(( TARGET_EPOCH - now_epoch ))
+
+        if (( remaining <= 0 )); then
+            if [[ -t 1 ]]; then
+                printf '\r\033[K'
+            fi
+            break
+        fi
+
+        local rem_str
+        rem_str="$(format_duration "$remaining")"
+        if [[ -t 1 ]]; then
+            printf '\r\033[K%s⏳ Kalan:%s %s%s%s  |  %sHedef:%s %s  |  %s[q] İptal%s' \
+                "$C_CYAN" "$C_RESET" "$C_BOLD" "$rem_str" "$C_RESET" \
+                "$C_DIM" "$C_RESET" "$TARGET_LABEL" "$C_DIM" "$C_RESET"
+        fi
+
+        if [[ -t 0 ]]; then
+            local key=""
+            if read -r -t 1 -n 1 -s key 2>/dev/null; then
+                if [[ "$key" == "q" || "$key" == "Q" ]]; then
+                    printf '\n'
+                    log_info "Alarm kullanıcı tarafından iptal edildi."
+                    exit 0
+                fi
+            fi
+        else
+            sleep 1
+        fi
+    done
+
+    if [[ "$CURSOR_HIDDEN" -eq 1 && -t 1 ]]; then
+        tput cnorm 2>/dev/null || printf '\033[?25h'
+        CURSOR_HIDDEN=0
+    fi
+}
+
+# Dönüş kodu: 0 = kapatıldı, 10 = snooze (ertele)
+ring_alarm() {
+    local rc=0
+    start_alarm_playback || rc=$?
+
+    printf '\n%s%s🔔 ALARM ÇALIYOR!%s\n' "$C_GREEN" "$C_BOLD" "$C_RESET"
+    printf '   %sÇalınan:%s %s\n' "$C_BOLD" "$C_RESET" "$CURRENT_PLAYING_NAME"
+    printf '   %sSes:%s %s%%  |  %sDöngü:%s %s\n' \
+        "$C_DIM" "$C_RESET" "$VOLUME" \
+        "$C_DIM" "$C_RESET" "$([[ "$LOOP" -eq 1 ]] && echo "Açık" || echo "Kapalı")"
+
+    notify_alarm "Alarm Çalıyor!" "$CURRENT_PLAYING_NAME"
+
+    if [[ "$rc" -eq 2 ]]; then
+        log_ok "Parça tamamlandı."
+        return 0
+    fi
+
+    if [[ -t 0 ]]; then
+        if [[ "${#MUSIC_FILES[@]}" -gt 1 && "$CURRENT_PLAYING_MODE" == "library" ]]; then
+            printf '\n   %s[s]%s Ertele (%s dk)   %s[n]%s Sonraki şarkı   %s[q/Enter]%s Kapat\n' \
+                "$C_YELLOW$C_BOLD" "$C_RESET" "$SNOOZE_MINUTES" \
+                "$C_CYAN$C_BOLD" "$C_RESET" \
+                "$C_RED$C_BOLD" "$C_RESET"
+        else
+            printf '\n   %s[s]%s Ertele (%s dk)   %s[q/Enter]%s Kapat\n' \
+                "$C_YELLOW$C_BOLD" "$C_RESET" "$SNOOZE_MINUTES" \
+                "$C_RED$C_BOLD" "$C_RESET"
+        fi
+
+        while :; do
+            # Oynatıcı kendiliğinden bittiyse (örn. --no-loop)
+            if [[ -n "$CURRENT_PLAYER_PID" ]] && ! kill -0 "$CURRENT_PLAYER_PID" 2>/dev/null; then
+                wait "$CURRENT_PLAYER_PID" 2>/dev/null || true
+                CURRENT_PLAYER_PID=""
+                if [[ "$LOOP" -eq 0 ]]; then
+                    log_ok "Alarm tamamlandı."
+                    return 0
+                fi
+                # Beklenmedik şekilde sonlandıysa yedek tona geç
+                log_warn "Oynatıcı beklenmedik şekilde kapandı; yedek tona geçiliyor."
+                start_mpv_source "$FALLBACK_TONE_URI" 1 0 || start_terminal_bell_fallback
+            fi
+
+            local key=""
+            if IFS= read -r -t 1 -n 1 -s key 2>/dev/null; then
+                case "$key" in
+                    s|S)
+                        stop_player
+                        return 10
+                        ;;
+                    n|N)
+                        if [[ "${#MUSIC_FILES[@]}" -gt 1 && "$CURRENT_PLAYING_MODE" == "library" ]]; then
+                            start_alarm_playback || true
+                            printf '   %s▶ Yeni parça:%s %s\n' "$C_CYAN" "$C_RESET" "$CURRENT_PLAYING_NAME"
+                        fi
+                        ;;
+                    q|Q|"")
+                        stop_player
+                        log_ok "Alarm kapatıldı. Günaydın!"
+                        return 0
+                        ;;
+                esac
+            fi
+        done
+    else
+        # Etkileşimsiz modda oynatıcının bitmesini bekle
+        if [[ -n "$CURRENT_PLAYER_PID" ]]; then
+            wait "$CURRENT_PLAYER_PID" 2>/dev/null || true
+            CURRENT_PLAYER_PID=""
+        fi
+        return 0
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Argüman ayrıştırma
+# ---------------------------------------------------------------------------
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -V|--version)
+                printf '%s %s\n' "$APP_NAME" "$APP_VERSION"
+                exit 0
+                ;;
+            -s|--hour)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği bir değer gerektirir."; exit 1; }
+                CLI_HOUR="$2"
+                shift 2
+                ;;
+            -d|--minute)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği bir değer gerektirir."; exit 1; }
+                CLI_MINUTE="$2"
+                shift 2
+                ;;
+            -m|--music-dir)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği bir klasör yolu gerektirir."; exit 1; }
+                CLI_MUSIC_DIRS+=("$2")
+                shift 2
+                ;;
+            -f|--file)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği bir dosya yolu veya URL gerektirir."; exit 1; }
+                CLI_FILE="$2"
+                shift 2
+                ;;
+            -v|--volume)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği 0-130 arası bir sayı gerektirir."; exit 1; }
+                if ! is_non_neg_int "$2" || (( 10#$2 > 130 )); then
+                    log_error "Geçersiz ses seviyesi: '$2' (0-130 arası olmalı)"
+                    exit 1
+                fi
+                VOLUME=$((10#$2))
+                shift 2
+                ;;
+            -z|--snooze)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği dakika değeri gerektirir."; exit 1; }
+                if ! is_non_neg_int "$2" || (( 10#$2 < 1 || 10#$2 > 120 )); then
+                    log_error "Geçersiz erteleme süresi: '$2' (1-120 dakika arası olmalı)"
+                    exit 1
+                fi
+                SNOOZE_MINUTES=$((10#$2))
+                shift 2
+                ;;
+            --fade)
+                [[ $# -lt 2 ]] && { log_error "$1 seçeneği saniye değeri gerektirir."; exit 1; }
+                if ! is_non_neg_int "$2" || (( 10#$2 > 300 )); then
+                    log_error "Geçersiz fade süresi: '$2' (0-300 saniye arası olmalı)"
+                    exit 1
+                fi
+                FADE_SECONDS=$((10#$2))
+                shift 2
+                ;;
+            --no-fade)
+                FADE_SECONDS=0
+                shift
+                ;;
+            --no-loop)
+                LOOP=0
+                shift
+                ;;
+            --loop)
+                LOOP=1
+                shift
+                ;;
+            --tone)
+                FORCE_TONE=1
+                shift
+                ;;
+            --scan)
+                ACTION_SCAN=1
+                shift
+                ;;
+            --test-sound)
+                ACTION_TEST_SOUND=1
+                shift
+                ;;
+            --save-config)
+                ACTION_SAVE_CONFIG=1
+                shift
+                ;;
+            --show-config)
+                ACTION_SHOW_CONFIG=1
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                log_error "Bilinmeyen seçenek: $1 (yardım için: alarm --help)"
+                exit 1
+                ;;
+            *)
+                if [[ -z "$CLI_POSITIONAL_TIME" ]]; then
+                    CLI_POSITIONAL_TIME="$1"
+                else
+                    log_error "Beklenmeyen fazla argüman: '$1'"
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Ana giriş noktası
+# ---------------------------------------------------------------------------
+
+main() {
+    # Önce kayıtlı ayarları yükle, sonra CLI argümanları üzerine yazsın
+    load_config
+    parse_args "$@"
+
+    if [[ "$ACTION_SHOW_CONFIG" -eq 1 ]]; then
+        show_config
+        exit 0
+    fi
+
+    if [[ "$ACTION_SAVE_CONFIG" -eq 1 ]]; then
+        save_config || exit 1
+        # Eğer yanında zaman verilmemişse yalnızca kaydedip çık
+        if [[ -z "$CLI_POSITIONAL_TIME" && -z "$CLI_HOUR" && -z "$CLI_MINUTE" && "$ACTION_SCAN" -eq 0 && "$ACTION_TEST_SOUND" -eq 0 ]]; then
+            exit 0
+        fi
+    fi
+
+    if [[ "$ACTION_SCAN" -eq 1 ]]; then
+        run_scan
+        exit 0
+    fi
+
+    if [[ "$ACTION_TEST_SOUND" -eq 1 ]]; then
+        run_test_sound
+        exit $?
+    fi
+
+    if [[ -z "$CLI_POSITIONAL_TIME" && -z "$CLI_HOUR" && -z "$CLI_MINUTE" ]]; then
+        usage
+        exit 1
+    fi
+
+    compute_target_time || exit 1
+
+    print_banner
+    validate_audio_setup || exit 1
+    acquire_wake_lock
+
+    if [[ "$WAKE_LOCK_ACQUIRED" -eq 1 ]]; then
+        log_ok "Termux wake-lock aktif (uyku modunda alarm korunuyor)."
+    fi
+
+    log_info "Alarm kuruldu → ${C_BOLD}${TARGET_LABEL}${C_RESET} | Ses: ${VOLUME}% | Erteleme: ${SNOOZE_MINUTES} dk | Fade: ${FADE_SECONDS}s"
+
+    while :; do
+        run_countdown
+        local ring_rc=0
+        ring_alarm || ring_rc=$?
+        if [[ "$ring_rc" -eq 10 ]]; then
+            local now_epoch
+            now_epoch="$(date +%s)"
+            TARGET_EPOCH=$(( now_epoch + SNOOZE_MINUTES * 60 ))
+            TARGET_LABEL="$(format_epoch "$TARGET_EPOCH" "%H:%M:%S") (Erteleme +${SNOOZE_MINUTES} dk)"
+            log_info "Alarm ${SNOOZE_MINUTES} dakika ertelendi → ${TARGET_LABEL}"
+            continue
+        fi
+        break
+    done
+}
+
+main "$@"
